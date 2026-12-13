@@ -116,7 +116,7 @@ def validate_sources(backfill: bool) -> None:
         raise ValueError("Required source secrets are not configured")
     for url in urls:
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname not in {"nssurge.com", "www.nssurge.com"} or not parsed.path.endswith(".xml"):
+        if parsed.scheme != "https" or parsed.hostname not in {"nssurge.com", "www.nssurge.com", "sgupd.com"} or not parsed.path.endswith(".xml"):
             raise ValueError("Invalid appcast secret value")
     if backfill:
         validate_download_url(LEGACY_ZIP)
