@@ -321,6 +321,8 @@ def publish(repo: str, build: Build, latest_stable_tag: str, repair: bool = Fals
                 "--notes-file", str(notes),
                 "--latest" if build.tag == latest_stable_tag else "--latest=false",
             ]
+            if build.channel == "beta":
+                command.append("--prerelease")
             command.extend((str(asset), str(checksums)))
         subprocess.run(command, check=True)
 
