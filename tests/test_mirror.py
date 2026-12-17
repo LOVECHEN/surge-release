@@ -98,9 +98,11 @@ class ParseLatestTests(unittest.TestCase):
         self.assertEqual(sorted([older.tag, stable.tag, beta.tag], reverse=True),
                          [beta.tag, stable.tag, older.tag])
 
+    @patch("scripts.mirror.release_commit")
+    @patch("scripts.mirror.create_order_anchor", return_value="test-anchor")
     @patch("scripts.mirror.subprocess.run")
     @patch("scripts.mirror.download", return_value="a" * 64)
-    def test_beta_title_does_not_set_prerelease_flag(self, _download, run):
+    def test_beta_uses_build_order_target_and_is_not_latest(self, _download, run, anchor, commit):
         beta = Build("beta", "6.12.0", 12810, "https://dl.nssurge.com/mac/v6/beta.zip")
         notes = []
         run.side_effect = lambda command, **_kwargs: notes.append(
@@ -110,8 +112,10 @@ class ParseLatestTests(unittest.TestCase):
         publish("LOVECHEN/surge-release", beta, "surge-00012800-rls-v6.11.0")
 
         command = run.call_args.args[0]
+        anchor.assert_called_once_with("LOVECHEN/surge-release", beta.number, commit.return_value)
+        self.assertEqual(command[command.index("--target") + 1], "test-anchor")
         self.assertIn("--latest=false", command)
-        self.assertNotIn("--prerelease", command)
+        self.assertIn("--prerelease", command)
         self.assertIn("- SHA-256: `", notes[0])
         self.assertNotIn(beta.url, notes[0])
 

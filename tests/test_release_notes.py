@@ -6,9 +6,11 @@ from scripts.mirror import Build, publish, sync_changelogs, without_redundant_ti
 
 
 class ReleaseNotesTests(unittest.TestCase):
+    @patch("scripts.mirror.release_commit")
+    @patch("scripts.mirror.create_order_anchor", return_value="test-anchor")
     @patch("scripts.mirror.subprocess.run")
     @patch("scripts.mirror.download", return_value="a" * 64)
-    def test_new_release_omits_redundant_lines(self, _download, run):
+    def test_new_release_omits_redundant_lines(self, _download, run, _anchor, _commit):
         build = Build("rls", "6.12.0", 12840, "https://dl.nssurge.com/mac/v6/Surge.zip")
         notes = []
         run.side_effect = lambda command, **_kwargs: notes.append(
@@ -17,6 +19,8 @@ class ReleaseNotesTests(unittest.TestCase):
 
         publish("LOVECHEN/surge-release", build, build.tag)
 
+        self.assertIn("--latest", run.call_args.args[0])
+        self.assertNotIn("--prerelease", run.call_args.args[0])
         self.assertIn("- SHA-256: `", notes[0])
         self.assertNotIn("## Surge for Mac", notes[0])
         self.assertNotIn("Official, unmodified ZIP.", notes[0])

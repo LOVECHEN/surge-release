@@ -17,6 +17,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 
 
@@ -38,6 +39,9 @@ SOURCE_ADDRESS = re.compile(r"https?://(?:dl\.|www\.)?nssurge\.com/mac/[^\s)<>]+
 CHANGELOG_BLOCK = re.compile(r"<!-- surge-changelog:start -->.*?<!-- surge-changelog:end -->", re.DOTALL)
 RELEASE_BOILERPLATE = re.compile(r"(?m)^Official, unmodified ZIP\.\n\n- Channel: `(rls|beta)`\n")
 LEGACY_CHANGELOG = "- Fixed a compatibility issue with 304 responses.\n- Fixed a Dashboard crash."
+MIRROR_TAG = re.compile(r"surge-([0-9]{8})-(?:rls|beta)-v[A-Za-z0-9._-]+\Z")
+ORDER_EPOCH = date(1970, 1, 1)
+ORDER_LIMIT = date(2099, 12, 31)
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,62 @@ def list_releases(repo: str) -> list[dict]:
         if len(batch) < 100:
             return releases
         page += 1
+
+
+def order_timestamp(number: int) -> str:
+    # GitHub can sort by version within a UTC day, so every build needs its own day.
+    if not 0 <= number <= (ORDER_LIMIT - ORDER_EPOCH).days:
+        raise ValueError("Build is outside GitHub's release ordering date range")
+    return f"{ORDER_EPOCH + timedelta(days=number)}T00:00:00Z"
+
+
+def github_api(endpoint: str, *args: str) -> dict:
+    return json.loads(subprocess.check_output(["gh", "api", endpoint, *args], text=True))
+
+
+def release_commit(repo: str, ref: str) -> dict:
+    return github_api(f"repos/{repo}/commits/{ref}", "--jq",
+                      "{sha, tree: .commit.tree.sha, date: .commit.committer.date}")
+
+
+def create_order_anchor(repo: str, number: int, parent: dict) -> str:
+    stamp = order_timestamp(number)
+    result = github_api(
+        f"repos/{repo}/git/commits", "-X", "POST", "-f", f"message=release order anchor: build {number}",
+        "-f", f"tree={parent['tree']}", "-f", f"parents[]={parent['sha']}",
+        "-f", "author[name]=surge-release-sort", "-f", "author[email]=noreply@users.noreply.github.com",
+        "-f", f"author[date]={stamp}", "-f", "committer[name]=surge-release-sort",
+        "-f", "committer[email]=noreply@users.noreply.github.com", "-f", f"committer[date]={stamp}",
+    )
+    return result["sha"]
+
+
+def repair_release_order(repo: str, dry_run: bool) -> int:
+    pending = []
+    for release in list_releases(repo):
+        if release.get("draft") or not (match := MIRROR_TAG.fullmatch(release["tag_name"])):
+            continue
+        number = int(match.group(1))
+        if release["created_at"] != order_timestamp(number):
+            pending.append((number, release["tag_name"]))
+
+    for number, tag in sorted(pending, reverse=True):
+        print(f"{'Would sort' if dry_run else 'Sorting'} {tag}: {order_timestamp(number)}", flush=True)
+        if dry_run:
+            continue
+        ref_path = f"repos/{repo}/git/ref/tags/{tag}"
+        target = github_api(ref_path)["object"]
+        if target["type"] != "commit":
+            raise ValueError(f"Expected a lightweight tag: {tag}")
+        parent = release_commit(repo, target["sha"])
+        # A previous attempt may have fast-forwarded the tag before the release edit failed.
+        anchor = parent["sha"]
+        if parent["date"] != order_timestamp(number):
+            anchor = create_order_anchor(repo, number, parent)
+            github_api(f"repos/{repo}/git/refs/tags/{tag}", "-X", "PATCH", "-f", f"sha={anchor}", "-F", "force=false")
+        subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--target", anchor],
+                       check=True, stdout=subprocess.DEVNULL)
+    return len(pending)
 
 
 def uploaded_zip_digest(release: dict) -> str | None:
@@ -314,9 +374,11 @@ def publish(repo: str, build: Build, latest_stable_tag: str, repair: bool = Fals
             command = ["gh", "release", "upload", build.tag, str(asset), str(checksums),
                        "--repo", repo, "--clobber"]
         else:
+            anchor = create_order_anchor(repo, build.number, release_commit(repo, "HEAD"))
             command = [
                 "gh", "release", "create", build.tag,
                 "--repo", repo,
+                "--target", anchor,
                 "--title", f"Surge for Mac {build.version} ({build.number}) · {channel_name}",
                 "--notes-file", str(notes),
                 "--latest" if build.tag == latest_stable_tag else "--latest=false",
@@ -333,10 +395,15 @@ def main() -> int:
     parser.add_argument("--backfill", action="store_true")
     parser.add_argument("--max-per-run", type=int, default=8)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--repair-order", action="store_true", help="Reorder existing mirror releases without republishing")
     args = parser.parse_args()
     if not 1 <= args.max_per_run <= 128:
         parser.error("--max-per-run must be between 1 and 128")
     repo = os.environ.get("GITHUB_REPOSITORY", "LOVECHEN/surge-release")
+    if args.repair_order:
+        count = repair_release_order(repo, args.dry_run)
+        print(f"{count} releases {'to reorder' if args.dry_run else 'reordered'}", flush=True)
+        return 0
     try:
         validate_sources(args.backfill)
         candidates, latest_stable_tag = planned_builds(args.channel, args.backfill)
